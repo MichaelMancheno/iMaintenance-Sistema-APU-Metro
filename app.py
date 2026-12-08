@@ -530,6 +530,150 @@ def romper_huecos(serie_t, serie_y):
     return y
 
 
+
+# ============================================================
+# 6b. INDICADORES UNE-EN 15341, GPS, RESUMEN DEL RANGO, GEMELO DE REFERENCIA
+# ============================================================
+
+def calcular_en15341(df, paso, regla, horas_mtto_prog):
+    """
+    T1 = tiempo de funcionamiento / (tiempo de funcionamiento + indisponibilidad por mantenimiento) x 100
+    T2 = tiempo disponible durante el tiempo requerido / tiempo requerido x 100
+    Supuestos (el dataset no trae órdenes de trabajo): indisponibilidad = tiempo en fallo (+ mtto
+    programado que indiques); tiempo requerido = todo el registro o solo con el tren en movimiento.
+    """
+    h = paso / 3600
+    ok = df["fallo"] == 0
+    t_func = float(ok.sum() * h)
+    t_indisp = float(df["fallo"].sum() * h + horas_mtto_prog)
+    t1 = t_func / (t_func + t_indisp) * 100 if (t_func + t_indisp) > 0 else np.nan
+
+    if regla.startswith("Tren en movimiento") and "gpsSpeed" in df.columns:
+        req = df["gpsSpeed"] > 0
+    else:
+        req = pd.Series(True, index=df.index)
+    t_req = float(req.sum() * h)
+    t_disp = float((req & ok).sum() * h)
+    t2 = t_disp / t_req * 100 if t_req > 0 else np.nan
+    return {"T1": t1, "T2": t2, "t_func_h": t_func, "t_indisp_h": t_indisp,
+            "t_req_h": t_req, "t_disp_req_h": t_disp}
+
+
+def datos_gps(df):
+    """Puntos GPS con coordenadas plausibles (descarta vacíos y (0,0))."""
+    if not {"gpsLat", "gpsLong"}.issubset(df.columns):
+        return pd.DataFrame()
+    cols = ["timestamp", "gpsLat", "gpsLong", "estado_operativo"]
+    if "gpsSpeed" in df.columns:
+        cols.append("gpsSpeed")
+    g = df[cols].dropna(subset=["gpsLat", "gpsLong"])
+    ok = (
+        (g["gpsLat"].abs() > 1e-6) & (g["gpsLong"].abs() > 1e-6)
+        & (g["gpsLat"].abs() <= 90) & (g["gpsLong"].abs() <= 180)
+    )
+    return g[ok]
+
+
+def distancia_km(g):
+    """Distancia recorrida (haversine) entre muestras consecutivas, ignorando saltos GPS."""
+    if len(g) < 2:
+        return 0.0
+    lat = np.radians(g["gpsLat"].to_numpy())
+    lon = np.radians(g["gpsLong"].to_numpy())
+    dt = g["timestamp"].diff().dt.total_seconds().to_numpy()[1:]
+    a = (np.sin(np.diff(lat) / 2) ** 2
+         + np.cos(lat[:-1]) * np.cos(lat[1:]) * np.sin(np.diff(lon) / 2) ** 2)
+    d = 6371.0 * 2 * np.arcsin(np.sqrt(a))
+    return float(d[(dt <= 60) & (d < 1.0)].sum())
+
+
+def figura_mapa(g, colorear):
+    n = max(1, len(g) // 5000)
+    p = g.iloc[::n]
+    nuevo = hasattr(go, "Scattermap")          # plotly >= 5.24; si no, Scattermapbox
+    Traza = go.Scattermap if nuevo else go.Scattermapbox
+
+    lat_c = float((p["gpsLat"].min() + p["gpsLat"].max()) / 2)
+    lon_c = float((p["gpsLong"].min() + p["gpsLong"].max()) / 2)
+    span = max(float(p["gpsLat"].max() - p["gpsLat"].min()),
+               float(p["gpsLong"].max() - p["gpsLong"].min()) * np.cos(np.radians(lat_c)), 1e-3)
+    zoom = float(np.clip(np.log2(360 / span) + 0.3, 2, 16))
+
+    fig = go.Figure()
+    fig.add_trace(Traza(lat=romper_huecos(p["timestamp"], p["gpsLat"]), lon=p["gpsLong"],
+                        mode="lines", line=dict(width=2, color="#94a3b8"),
+                        hoverinfo="skip", name="Recorrido"))
+    hover = p["timestamp"].dt.strftime("%H:%M:%S")
+    if colorear == "Velocidad" and "gpsSpeed" in p.columns:
+        fig.add_trace(Traza(lat=p["gpsLat"], lon=p["gpsLong"], mode="markers", text=hover,
+                            marker=dict(size=6, color=p["gpsSpeed"], colorscale="Turbo",
+                                        showscale=True, colorbar=dict(title="gpsSpeed")),
+                            name="Velocidad"))
+    else:
+        for estado, color in {"Normal": "#16a34a", "Pre_fallo": "#f59e0b", "Fallo": "#dc2626"}.items():
+            q = p[p["estado_operativo"] == estado]
+            if not q.empty:
+                fig.add_trace(Traza(lat=q["gpsLat"], lon=q["gpsLong"], mode="markers",
+                                    text=q["timestamp"].dt.strftime("%H:%M:%S"),
+                                    marker=dict(size=6, color=color), name=estado))
+    for etiqueta, fila, color in [("Inicio", g.iloc[0], "#2563eb"), ("Fin", g.iloc[-1], "#000000")]:
+        fig.add_trace(Traza(lat=[fila["gpsLat"]], lon=[fila["gpsLong"]], mode="markers",
+                            marker=dict(size=13, color=color), name=etiqueta,
+                            text=[fila["timestamp"].strftime("%Y-%m-%d %H:%M:%S")]))
+
+    capa = dict(style="open-street-map", center=dict(lat=lat_c, lon=lon_c), zoom=zoom)
+    fig.update_layout(**({"map": capa} if nuevo else {"mapbox": capa}),
+                      height=520, margin=dict(l=0, r=0, t=0, b=0),
+                      legend=dict(orientation="h", y=1.02))
+    return fig
+
+
+def resumen_variables(df, cols):
+    filas = []
+    for c in cols:
+        if c in df.columns:
+            v = df[c].dropna()
+            if not v.empty:
+                filas.append({
+                    "Variable": c, "Media": v.mean(), "Desv. est.": v.std(), "Mín": v.min(),
+                    "P5": v.quantile(0.05), "Mediana": v.median(), "P95": v.quantile(0.95),
+                    "Máx": v.max(),
+                })
+    return pd.DataFrame(filas).round(3)
+
+
+@st.cache_resource(show_spinner="Entrenando el gemelo de referencia…")
+def entrenar_gemelo(_res, clave, corte_iso, objetivo):
+    """
+    Gemelo de referencia (digital shadow): modelo de datos que predice la variable objetivo
+    SOLO a partir de las condiciones de operación (corriente, ciclo de trabajo del compresor y su
+    historia de 30 min). Entrenado con datos normales; el residuo (real - predicho) es el indicador.
+    """
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    r = _res.copy()
+    tgt = f"{objetivo}_mean"
+    if tgt not in r.columns:
+        return None
+    idx = r.set_index("timestamp")
+    r["duty_on_30m"] = idx["duty_on"].rolling("30min").mean().to_numpy()
+    r["duty_carga_30m"] = idx["duty_carga"].rolling("30min").mean().to_numpy()
+    pred = [c for c in ["Motor_current_mean", "duty_on", "duty_carga", "duty_on_30m", "duty_carga_30m"]
+            if c in r.columns]
+    ent = r["entrena"].to_numpy()
+    if ent.sum() < 500 or not pred:
+        return None
+
+    modelo = HistGradientBoostingRegressor(max_iter=200, random_state=42)
+    modelo.fit(r.loc[ent, pred], r.loc[ent, tgt])
+    r["real"] = r[tgt]
+    r["predicho"] = modelo.predict(r[pred])
+    r["residuo"] = r["real"] - r["predicho"]
+    r["residuo_s"] = r.set_index("timestamp")["residuo"].rolling("30min").mean().to_numpy()
+    sigma = float(r.loc[ent, "residuo_s"].std())
+    return r[["timestamp", "estado_operativo", "entrena", "real", "predicho", "residuo", "residuo_s"]], sigma
+
+
 # ============================================================
 # 7. BARRA LATERAL Y CARGA
 # ============================================================
@@ -600,6 +744,12 @@ percentil = st.sidebar.slider("Percentil del umbral (sobre entrenamiento)", 99.0
 persist = st.sidebar.slider("Persistencia mínima de la alarma (min)", 1, 60, 10)
 ventana_h = st.sidebar.slider("Ventana de búsqueda antes del fallo (h)", 1, 72, 24)
 
+st.sidebar.divider()
+st.sidebar.subheader("Indicadores UNE-EN 15341")
+opciones_req = ["Todo el registro"] + (["Tren en movimiento (gpsSpeed > 0)"] if "gpsSpeed" in df.columns else [])
+regla_req = st.sidebar.selectbox("Tiempo requerido", opciones_req)
+h_mtto = st.sidebar.number_input("Mantenimiento programado en el rango (h)", 0.0, 10000.0, 0.0, 0.5)
+
 
 # ============================================================
 # 8. FILTRADO Y KPIs
@@ -655,6 +805,43 @@ st.divider()
 
 
 # ============================================================
+# 9b. INDICADORES TÉCNICOS UNE-EN 15341 (T1, T2)
+# ============================================================
+
+st.subheader("Indicadores técnicos de mantenimiento (UNE-EN 15341)")
+en = calcular_en15341(df_view, paso_real, regla_req, h_mtto)
+
+
+def pct(x):
+    return f"{x:.2f}%" if pd.notna(x) else "N/A"
+
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("T1 · Disponibilidad ligada al mantenimiento", pct(en["T1"]),
+          f"{en['t_func_h']:.1f} h de funcionamiento")
+k2.metric("T2 · Disponibilidad sobre tiempo requerido", pct(en["T2"]),
+          f"{en['t_disp_req_h']:.1f} h de {en['t_req_h']:.1f} h")
+k3.metric("Indisponibilidad considerada", f"{en['t_indisp_h']:.1f} h")
+k4.metric("Tiempo requerido", f"{en['t_req_h']:.1f} h")
+
+with st.expander("Fórmulas y supuestos"):
+    st.latex(r"T_1 = \frac{TF}{TF + TI}\times 100 \qquad T_2 = \frac{TD}{TR}\times 100")
+    st.markdown(
+        """
+        - **TF**: tiempo total de funcionamiento (registros sin fallo).
+        - **TI**: tiempo de indisponibilidad por mantenimiento. Aquí se aproxima con el tiempo en fallo
+          más el mantenimiento programado que indiques en la barra lateral.
+        - **TR**: tiempo requerido, intervalo en que el usuario demanda que el elemento cumpla su función.
+          El dataset no trae horarios de servicio: elige «todo el registro» o «tren en movimiento».
+        - **TD**: tiempo disponible conseguido dentro del tiempo requerido.
+        - El dataset no incluye órdenes de trabajo, así que son indicadores aproximados. Comprueba la
+          numeración y redacción exactas (T1, T2) en el texto de la norma.
+        """
+    )
+st.divider()
+
+
+# ============================================================
 # 10. SERIE TEMPORAL E IMPACTO POR MODO DE FALLO
 # ============================================================
 
@@ -702,6 +889,57 @@ with col_der:
     else:
         st.success("No hay episodios de fallo en el periodo seleccionado.")
 
+st.divider()
+
+
+# ============================================================
+# 10b. MAPA GPS Y RESUMEN DEL RANGO
+# ============================================================
+
+st.subheader("Recorrido GPS del tren en el rango seleccionado")
+gps = datos_gps(df_view)
+if gps.empty:
+    st.info("No hay coordenadas GPS válidas en este rango (vacías o en 0,0).")
+else:
+    cm1, cm2, cm3, cm4 = st.columns(4)
+    cm1.metric("Puntos GPS válidos", f"{len(gps):,}")
+    cm2.metric("Distancia estimada", f"{distancia_km(gps):.1f} km")
+    if "gpsSpeed" in gps.columns:
+        mov = gps.loc[gps["gpsSpeed"] > 0, "gpsSpeed"]
+        cm3.metric("Velocidad media en movimiento", f"{mov.mean():.1f}" if len(mov) else "N/A")
+        cm4.metric("Velocidad máxima", f"{gps['gpsSpeed'].max():.0f}")
+    opciones_color = ["Estado operativo"] + (["Velocidad"] if "gpsSpeed" in gps.columns else [])
+    colorear = st.radio("Colorear el recorrido por", opciones_color, horizontal=True)
+    st.plotly_chart(figura_mapa(gps, colorear), **ANCHO_PLOT)
+    st.caption("El mapa usa las coordenadas del dataset; si el rango es largo se muestrea para ir fluido. "
+               "La distancia suma tramos entre muestras consecutivas e ignora saltos GPS.")
+
+st.subheader("Resumen de variables en el rango")
+vars_res = [c for c in ["TP2", "TP3", "H1", "DV_pressure", "Reservoirs", "Oil_temperature",
+                        "Motor_current", "Flowmeter"] if c in df_view.columns]
+st.dataframe(resumen_variables(df_view, vars_res), hide_index=True, **ANCHO_DF)
+
+cr1, cr2 = st.columns([1.3, 1])
+with cr1:
+    st.markdown("**Media por estado de la máquina** (el promedio global mezcla regímenes distintos)")
+    por_estado_df = (
+        df_view[df_view["estado_maquina"] != "Sin dato"]
+        .groupby("estado_maquina")[vars_res].mean().T.round(3).reset_index()
+        .rename(columns={"index": "Variable"})
+    )
+    st.dataframe(por_estado_df, hide_index=True, **ANCHO_DF)
+with cr2:
+    st.markdown("**Operación del compresor**")
+    est = df_view["estado_maquina"]
+    h_reg = len(df_view) * paso_real / 3600
+    encendido = float((est.isin(["Descargado", "Carga"])).mean() * 100)
+    carga_pct = float((est == "Carga").mean() * 100)
+    ciclos = int(((est == "Carga") & (est.shift() != "Carga")).sum())
+    st.metric("Compresor encendido", f"{encendido:.1f}% del tiempo")
+    st.metric("En carga", f"{carga_pct:.1f}% del tiempo")
+    st.metric("Ciclos de carga", f"{ciclos}", f"{ciclos / h_reg:.1f} por hora" if h_reg > 0 else None)
+st.caption("El ciclo de trabajo (% en carga y ciclos por hora) sube cuando hay fugas de aire: "
+           "el compresor trabaja más para mantener la presión.")
 st.divider()
 
 
@@ -831,6 +1069,64 @@ else:
             x3.metric("Balance", f"{ahorro - gasto:,.0f} €")
             st.caption("Valores de ejemplo para ilustrar el razonamiento de coste del ciclo de vida; "
                        "sustitúyelos por datos reales del operador. Solo cuenta fallos del periodo de test.")
+st.divider()
+
+
+# ============================================================
+# 13b. GEMELO DE REFERENCIA (digital shadow)
+# ============================================================
+
+st.subheader("Gemelo de referencia: ¿qué valor debería tener la variable?")
+if res is None or not SKLEARN_OK:
+    st.info("Requiere scikit-learn y suficientes datos normales antes de la fecha de corte.")
+else:
+    objetivo = st.selectbox("Variable a modelar", [c for c in ["Oil_temperature", "TP3", "Reservoirs"]
+                                                   if f"{c}_mean" in res.columns])
+    salida_g = entrenar_gemelo(res, clave, corte.isoformat(), objetivo)
+    if salida_g is None:
+        st.warning("No se pudo entrenar el gemelo con los datos disponibles.")
+    else:
+        gem, sigma = salida_g
+        gv = gem[(gem["timestamp"] >= t_ini) & (gem["timestamp"] < t_fin)]
+        test = gem[(~gem["entrena"]) & (gem["estado_operativo"] == "Normal")]
+        rmse_ent = float(np.sqrt((gem.loc[gem["entrena"], "residuo"] ** 2).mean()))
+        rmse_test = float(np.sqrt((test["residuo"] ** 2).mean())) if len(test) else np.nan
+
+        g1, g2, g3 = st.columns(3)
+        g1.metric("Error (RMSE) en entrenamiento", f"{rmse_ent:.3f}")
+        g2.metric("Error (RMSE) en test normal", f"{rmse_test:.3f}" if pd.notna(rmse_test) else "N/A")
+        g3.metric("Banda de alarma (3σ del residuo)", f"± {3 * sigma:.3f}")
+
+        fig_g = go.Figure()
+        fig_g.add_trace(go.Scattergl(x=gv["timestamp"], y=romper_huecos(gv["timestamp"], gv["real"]),
+                                     mode="lines", name="Real", line=dict(width=1.2)))
+        fig_g.add_trace(go.Scattergl(x=gv["timestamp"], y=romper_huecos(gv["timestamp"], gv["predicho"]),
+                                     mode="lines", name="Gemelo (esperado)", line=dict(width=1.2, dash="dot")))
+        fig_g.update_layout(height=320, margin=dict(l=10, r=10, t=30, b=10), hovermode="x unified",
+                            yaxis_title=objetivo)
+        st.plotly_chart(fig_g, **ANCHO_PLOT)
+
+        fig_r = go.Figure(go.Scattergl(x=gv["timestamp"], y=romper_huecos(gv["timestamp"], gv["residuo_s"]),
+                                       mode="lines", name="Residuo suavizado (30 min)"))
+        fig_r.add_hline(y=3 * sigma, line_dash="dash", line_color="orange")
+        fig_r.add_hline(y=-3 * sigma, line_dash="dash", line_color="orange")
+        for _, e in episodios.iterrows():
+            fig_r.add_vrect(x0=e["inicio"], x1=e["fin"] + pd.Timedelta(seconds=paso_real),
+                            fillcolor=colores.get(e["tipo_fallo"], "rgba(255,0,0,0.2)"),
+                            layer="below", line_width=0)
+        fig_r.update_layout(height=260, margin=dict(l=10, r=10, t=30, b=10), hovermode="x unified",
+                            yaxis_title="Real − esperado")
+        st.plotly_chart(fig_r, **ANCHO_PLOT)
+
+        res_estado = (gem[~gem["entrena"]].groupby("estado_operativo")["residuo"].mean().round(3)
+                      .reset_index().rename(columns={"residuo": "Residuo medio (test)"}))
+        st.dataframe(res_estado, hide_index=True, **ANCHO_DF)
+        st.caption(
+            "Esto es un gemelo de referencia (digital shadow) basado en datos, no un gemelo digital físico. "
+            "Aprende cuánto debería valer la variable dado el régimen de trabajo del compresor, y el residuo "
+            "mide la desviación. Un gemelo físico exigiría un modelo termodinámico del compresor y del circuito "
+            "neumático (volúmenes, curvas, caudales de consumo, temperatura ambiente) que este dataset no aporta."
+        )
 st.divider()
 
 
