@@ -1,5 +1,3 @@
-App
- · PY
 # -*- coding: utf-8 -*-
 """
 iMaintenance APU — Fiabilidad, diagnóstico y detección temprana (MetroPT, Metro do Porto)
