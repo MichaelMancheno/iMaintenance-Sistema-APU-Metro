@@ -42,7 +42,12 @@ st.set_page_config(
 )
 
 # Puedes cambiarla aquí, desde la barra lateral o con la variable IMAINT_DATA.
-RUTA_POR_DEFECTO = os.environ.get("IMAINT_DATA", r"C:\Users\Michael\Downloads\PR\data.csv")
+_DIR_REPO = Path(__file__).resolve().parent
+_CANDIDATA_DATA = next(
+    (p for p in sorted((_DIR_REPO / "Data").glob("*")) if p.is_file()),
+    _DIR_REPO / "Data" / "data.parquet",
+)
+RUTA_POR_DEFECTO = os.environ.get("IMAINT_DATA", str(_CANDIDATA_DATA))
 
 PASO_SEGUNDOS = 10.0        # frecuencia esperada
 PRE_FALLO_HORAS = 2.0       # ventana "pre-fallo" excluida del entrenamiento
