@@ -2,14 +2,6 @@
 """
 iMaintenance APU — Fiabilidad, diagnóstico y detección temprana (MetroPT, Metro do Porto)
  
-Ejecutar:   streamlit run app.py
-Requisitos: pip install streamlit pandas numpy plotly pyarrow scikit-learn
- 
-Corrección principal respecto a la versión anterior:
-  * Había DOS funciones cargar_datos(). La segunda (detección por firma binaria)
-    sobrescribía a la primera y se saltaba toda la limpieza: no convertía timestamp,
-    no creaba 'fallo' ni 'tipo_fallo' (que el parquet no trae) y fallaba después.
-    Ahora hay una sola ruta: leer (detectando el formato real) -> limpiar -> etiquetar.
 """
  
 import inspect
