@@ -109,4 +109,4 @@ Python · Streamlit · pandas · NumPy · Plotly · scikit-learn · PyArrow
 
 ## Licencia
 
-Código bajo licencia MIT (ajusta según prefieras). Los datos de MetroPT se rigen por la licencia de sus autores.
+Código bajo licencia MIT. Los datos de MetroPT se rigen por la licencia de sus autores.
