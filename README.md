@@ -67,8 +67,7 @@ $env:IMAINT_DATA="C:\ruta\al\archivo"; streamlit run app.py
 .
 ├── app.py              # Aplicación Streamlit
 ├── requirements.txt
-├── Data/               # Dataset MetroPT (no versionado)
-└── docs/               # Capturas y documentación
+└── Data/               # Dataset MetroPT (parquet)
 ```
 
 ## Metodología en breve
